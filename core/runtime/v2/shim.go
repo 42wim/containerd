@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -49,12 +50,14 @@ import (
 	"github.com/containerd/containerd/v2/pkg/archive"
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/containerd/containerd/v2/pkg/atomicfile"
+	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/dialer"
 	"github.com/containerd/containerd/v2/pkg/identifiers"
 	"github.com/containerd/containerd/v2/pkg/protobuf"
 	ptypes "github.com/containerd/containerd/v2/pkg/protobuf/types"
 	client "github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/containerd/v2/pkg/timeout"
+	"github.com/opencontainers/runtime-spec/specs-go"
 )
 
 const (
@@ -606,6 +609,47 @@ func (s *shimTask) Create(ctx context.Context, opts runtime.CreateOpts) (runtime
 		Checkpoint: opts.Checkpoint,
 		Options:    typeurl.MarshalProto(topts),
 	}
+
+	// sentinel to disable lograte if necessary
+	_, err := os.Stat("/var/run/containerd/normalflow")
+	_, err2 := os.Stat("/bin/shim-journald-limiter")
+	if err != nil && err2 == nil {
+		v, err := typeurl.UnmarshalAny(opts.Spec)
+		if err != nil {
+			fmt.Printf("unmarshalAny failed: %s", err)
+		}
+
+		lograte := ""
+		if sp, ok := v.(*specs.Spec); ok && sp != nil && sp.Process != nil {
+			for _, e := range sp.Process.Env {
+				s := strings.Split(e, "=")
+				if len(s) == 2 && s[0] == "NOMAD_META_NOMADGEN_LOGRATE" {
+					lograte = s[1]
+				}
+			}
+		}
+
+		if lograte != "" {
+			uri, _ := url.Parse("binary:///bin/shim-journald-limiter?lograte=" + lograte)
+			ioFn := cio.LogURI(uri)
+			i, err := ioFn(s.ID())
+			if err != nil {
+				return nil, err
+			}
+
+			defer func() {
+				if err != nil && i != nil {
+					i.Cancel()
+					i.Close()
+				}
+			}()
+			cfg := i.Config()
+
+			request.Stderr = cfg.Stderr
+			request.Stdout = cfg.Stdout
+		}
+	}
+
 	for _, m := range opts.Rootfs {
 		request.Rootfs = append(request.Rootfs, &types.Mount{
 			Type:    m.Type,
@@ -615,7 +659,7 @@ func (s *shimTask) Create(ctx context.Context, opts runtime.CreateOpts) (runtime
 		})
 	}
 
-	_, err := s.task.Create(ctx, request)
+	_, err = s.task.Create(ctx, request)
 	if err != nil {
 		return nil, errgrpc.ToNative(err)
 	}
